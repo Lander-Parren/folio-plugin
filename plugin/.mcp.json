@@ -2,7 +2,8 @@
   "mcpServers": {
     "folio": {
       "type": "http",
-      "url": "https://folio-production-9caabc59.up.railway.app/api/mcp"
+      "url": "https://folio-production-9caabc59.up.railway.app/api/mcp",
+      "headersHelper": "node ${CLAUDE_PLUGIN_ROOT}/hooks/mcp-auth.mjs"
     }
   }
 }

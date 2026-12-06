@@ -1,6 +1,6 @@
 {
   "name": "folio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Publish artifacts to Folio for review, pull them back, and keep linked files on the latest version.",
   "author": {
     "name": "Lander Parren"

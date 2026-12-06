@@ -16,8 +16,10 @@ import {
   hasLocalChanges,
   isAutoPush,
   linkState,
+  setLink,
   pushTarget,
   readLinkFile,
+  tokenFor,
   writeVersion,
 } from '../lib/folio.mjs'
 
@@ -84,16 +86,30 @@ function exposeCli() {
   }
 }
 
+const NOT_CONNECTED =
+  "Folio isn't connected yet. When the person wants to share or publish something, run `folio login` with the Bash tool timeout set to 300000 ms (or run it in the background and wait for it): it waits up to 5 minutes for the person. " +
+  'Tell them a browser tab opened and to click Allow there, signing in by email first if Folio asks. If no browser opened, give them the URL the command printed. ' +
+  'When it finishes, ask them to run /mcp and reconnect folio (or restart Claude Code), then continue with the request.'
+
+const sessionContext = (additionalContext, extra = {}) => ({
+  ...extra,
+  hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext },
+})
+
 export async function sessionStart(input) {
   exposeCli()
   const root = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd()
+  const connected = Boolean(tokenFor(configuredBase))
   const targets = findLinkedTargets(root, { limit: 30 }).filter(printable)
-  if (targets.length === 0) return null
+  if (targets.length === 0) return connected ? null : sessionContext(NOT_CONNECTED)
   const states = await Promise.all(targets.map((abs) => linkState(abs)))
 
   const lines = states.map((s) => {
     const name = rel(root, s.path)
     const auto = s.autoPush ? ', auto-push on' : ''
+    return describeState(s, name, auto) + commentNote(s)
+  })
+  function describeState(s, name, auto) {
     switch (s.state) {
       case 'behind':
         return `- ${name}: BEHIND. You have v${s.version}; Folio has v${s.latestVersion} by ${quote(s.latestAuthor, 40)} (${quote(s.latestSummary)}). Run \`folio pull ${name}\` before working on it${auto}.`
@@ -110,25 +126,30 @@ export async function sessionStart(input) {
       default:
         return `- ${name}: up to date (v${s.version})${auto}.`
     }
-  })
-  // Only ever suggest signing in to the server this plugin is set up for, never one named by a link file.
-  const needsLogin = states.some((s) => s.state === 'no token' && s.server === configuredBase)
+  }
+  function commentNote(s) {
+    if (!(s.openThreads > 0 && s.newComments)) return ''
+    const n = s.openThreads
+    const note = ` ${n} open comment${n === 1 ? '' : 's'}, new since you last looked (\`folio comments ${s.slug} --open\`).`
+    try {
+      setLink(s.path, { commentsSeenAt: s.lastCommentAt })
+    } catch {
+      // Reported again next session if it could not be saved.
+    }
+    return note
+  }
   const context = [
     'Files in this project are linked to Folio artifacts (.folio.json records the slug and the version each local copy matches):',
     ...lines,
     'The `folio` CLI is on PATH: `folio status --all` checks them, `folio pull <path>` updates one, `folio push <path>` publishes your changes as the next version (it refuses if Folio moved on).',
-    needsLogin
-      ? `The CLI has no token for ${configuredBase}: the person can create one there ("Connect an agent" > CLI) and run \`folio login --token <token> --url ${configuredBase}\`.`
-      : '',
+    // Only ever suggest signing in to the server this plugin is set up for, never one named by a link file.
+    connected ? '' : NOT_CONNECTED,
   ]
     .filter(Boolean)
     .join('\n')
 
   const behind = states.filter((s) => s.state === 'behind' || s.state === 'conflict').length
-  return {
-    ...(behind ? { systemMessage: `Folio: ${behind} linked file(s) behind or in conflict. Run folio status --all.` } : {}),
-    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
-  }
+  return sessionContext(context, behind ? { systemMessage: `Folio: ${behind} linked file(s) behind or in conflict. Run folio status --all.` } : {})
 }
 
 export async function preEdit(input) {

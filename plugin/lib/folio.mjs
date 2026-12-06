@@ -1,8 +1,10 @@
 // The Folio CLI and the helpers the Claude Code plugin's hooks use.
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { spawn } from 'node:child_process'
 
 const configPath = () => path.join(os.homedir(), '.folio-cli.json')
 
@@ -21,12 +23,28 @@ function saveConfig(cfg) {
   fs.writeFileSync(configPath(), JSON.stringify(cfg, null, 2), { mode: 0o600 })
 }
 
-// Personal agent tokens (folio_pat_…), one per server URL
+/**
+ * Saved tokens are keyed by the server's origin (lowercase host, no path or trailing
+ * slash), the way the plugin's MCP headersHelper looks them up.
+ */
+function tokenKey(baseUrl) {
+  const raw = String(baseUrl).trim().replace(/\/+$/, '')
+  try {
+    const { origin } = new URL(raw)
+    return origin && origin !== 'null' ? origin : raw
+  } catch {
+    return raw
+  }
+}
+
+// Agent tokens (folio_pat_…), one per server
 function saveAgentToken(baseUrl, token) {
   const cfg = loadConfig()
   cfg.agentTokens = cfg.agentTokens || {}
-  if (token) cfg.agentTokens[baseUrl] = token
-  else delete cfg.agentTokens[baseUrl]
+  // An older CLI may have saved this server under its URL as typed.
+  delete cfg.agentTokens[String(baseUrl)]
+  if (token) cfg.agentTokens[tokenKey(baseUrl)] = token
+  else delete cfg.agentTokens[tokenKey(baseUrl)]
   // Drop credentials from the team-key era
   delete cfg.teamKeys
   delete cfg.tokens
@@ -34,7 +52,8 @@ function saveAgentToken(baseUrl, token) {
 }
 
 function getSavedAgentToken(baseUrl) {
-  return loadConfig().agentTokens?.[baseUrl] || null
+  const saved = loadConfig().agentTokens || {}
+  return saved[tokenKey(baseUrl)] || saved[String(baseUrl)] || null
 }
 
 function parseArgs(argv) {
@@ -106,13 +125,15 @@ function readBundleFolder(root) {
 // ---------- Talking to a server ----------
 
 let FLAG_TOKEN = null
+const DEFAULT_URL = 'https://folio-production-9caabc59.up.railway.app'
+
 // The server named by --url / FOLIO_URL (or the default). Set in main() or configure().
 let CONFIGURED_BASE = null
 let REQUEST_TIMEOUT_MS = 30_000
 
 /** Settings for callers that import this file instead of running it (the Claude Code hooks). */
 export function configure({ url, token, timeoutMs } = {}) {
-  CONFIGURED_BASE = url ? String(url).replace(/\/+$/, '') : 'http://localhost:3000'
+  CONFIGURED_BASE = url ? String(url).replace(/\/+$/, '') : DEFAULT_URL
   FLAG_TOKEN = token || null
   if (timeoutMs) REQUEST_TIMEOUT_MS = timeoutMs
   return CONFIGURED_BASE
@@ -133,7 +154,7 @@ export function tokenFor(base) {
 async function request(base, route, opts = {}) {
   const token = tokenFor(base)
   if (!token) {
-    throw new CliError(`Agent token required for ${base}. Create one in Folio under "Connect an agent", then run: folio login --token <token> --url ${base}`)
+    throw new CliError(`Not logged in to ${base}. Run: folio login`)
   }
   const res = await fetch(`${base}${route}`, {
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -152,6 +173,173 @@ async function request(base, route, opts = {}) {
 
 function fail(res) {
   throw new CliError(`Error (${res.status}): ${res.data?.error || res.data?.raw || 'request failed'}`)
+}
+
+// ---------- login: sign in through the browser ----------
+// A loopback server on 127.0.0.1 waits for Folio to send the browser back with a
+// one-time code, which the CLI trades (with its PKCE verifier) for a token.
+
+function openInBrowser(url) {
+  const [cmd, args] =
+    process.platform === 'darwin'
+      ? ['open', [url]]
+      : process.platform === 'win32'
+        ? // start runs through cmd, where & would split the command.
+          ['cmd', ['/c', 'start', '', url.replace(/&/g, '^&')]]
+        : ['xdg-open', [url]]
+  try {
+    const child = spawn(cmd, args, { stdio: 'ignore', detached: true })
+    // No browser opener: the URL is printed, so there is nothing more to do.
+    child.on('error', () => {})
+    child.unref()
+  } catch {}
+}
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+
+/** Answer the browser tab, and resolve once the page is sent (or the tab went away). */
+function answerTab(res, status, title, text) {
+  return new Promise((resolve) => {
+    res.once('close', resolve)
+    res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
+    res.end(
+      `<!doctype html><meta charset="utf-8"><title>${escapeHtml(title)}</title>` +
+        `<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">` +
+        `<h1 style="font-size:1.25rem">${escapeHtml(title)}</h1><p>${escapeHtml(text)}</p></body>`,
+      resolve,
+    )
+  })
+}
+
+/**
+ * Revoke a token this machine no longer uses. Folio only revokes `folio login`
+ * tokens this way; a token made under Connect an agent stays valid and the answer
+ * is { revoked: false }. Returns true, false, or null when Folio couldn't be asked.
+ */
+async function revokeOnServer(base, token, timeoutMs = REQUEST_TIMEOUT_MS) {
+  try {
+    const res = await fetch(`${base}/api/cli/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (res.status === 204) return true
+    const data = await res.json().catch(() => null)
+    return res.ok && data?.revoked === false ? false : null
+  } catch {
+    return null
+  }
+}
+
+/** Sign in to Folio in the browser and save the token for base. */
+export async function loginWithBrowser(base, { openUrl = openInBrowser, timeoutMs = 300_000, deviceName = os.hostname() } = {}) {
+  const verifier = crypto.randomBytes(32).toString('base64url')
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url')
+  const state = crypto.randomBytes(24).toString('base64url')
+
+  let onCallback
+  let taken = false
+  const callback = new Promise((resolve) => (onCallback = resolve))
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    if (url.pathname !== '/callback') {
+      res.writeHead(404, { 'Content-Type': 'text/plain', Connection: 'close' })
+      res.end('Not found')
+      return
+    }
+    if (taken) {
+      void answerTab(res, 409, 'Folio login already finished', 'This login has already finished. Return to your terminal.')
+      return
+    }
+    // Any page can send the browser here. Only the callback that carries our state
+    // counts; anything else gets an error page while the real one is awaited.
+    if (url.searchParams.get('state') !== state) {
+      void answerTab(
+        res,
+        400,
+        'Folio login did not finish',
+        'This page did not come from the login your terminal is waiting for. Return to your terminal.',
+      )
+      return
+    }
+    taken = true
+    onCallback({ url, res })
+  })
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', resolve)
+  })
+  const redirectUri = `http://127.0.0.1:${server.address().port}/callback`
+
+  let timer
+  try {
+    const params = new URLSearchParams({
+      redirect_uri: redirectUri,
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      // Kept short: the whole URL has to survive Folio's sign-in redirect.
+      device: String(deviceName).slice(0, 40),
+    })
+    const authorizeUrl = `${base}/cli/authorize?${params}`
+    console.error(`Opening your browser to sign in to ${base}. If it doesn't open, visit:\n${authorizeUrl}`)
+    openUrl(authorizeUrl)
+
+    const timedOut = new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new CliError(`Login timed out after ${Math.round(timeoutMs / 1000)}s. Run folio login again.`)),
+        timeoutMs,
+      )
+    })
+    const { url, res } = await Promise.race([callback, timedOut])
+    try {
+      const q = url.searchParams
+      if (q.get('error') === 'access_denied') throw new CliError('Login cancelled.')
+      if (q.get('error')) throw new CliError(`Login failed: ${q.get('error_description') || q.get('error')}`)
+      if (!q.get('code')) throw new CliError('Login failed: the browser came back without a code. Run folio login again.')
+
+      const tokenRes = await fetch(`${base}/api/cli/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: q.get('code'), code_verifier: verifier, redirect_uri: redirectUri }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }).catch((err) => {
+        throw new CliError(`Login failed: could not reach ${base} (${err.message}).`)
+      })
+      const data = await tokenRes.json().catch(() => ({}))
+      if (!tokenRes.ok || typeof data.token !== 'string') {
+        throw new CliError(`Login failed: ${data.error_description || data.error || `Folio answered ${tokenRes.status}`}`)
+      }
+      const previous = getSavedAgentToken(base)
+      saveAgentToken(base, data.token)
+      await answerTab(res, 200, 'Signed in to Folio', `The Folio CLI is signed in as ${data.email}. You can close this tab.`)
+      // The token this replaces would otherwise stay in Folio unused. Best effort, and silent.
+      if (previous && previous !== data.token) await revokeOnServer(base, previous, 5_000)
+      return { email: data.email }
+    } catch (err) {
+      await answerTab(res, 400, 'Folio login did not finish', `${err.message} Return to your terminal.`)
+      throw err
+    }
+  } finally {
+    clearTimeout(timer)
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(() => resolve()))
+  }
+}
+
+/**
+ * Forget the token saved for base. Folio revokes it too when it came from folio login;
+ * a token made under Connect an agent stays valid there. If Folio can't be reached,
+ * forgetting it here still signs this machine out.
+ */
+export async function logout(base) {
+  const saved = getSavedAgentToken(base)
+  const revoked = saved ? await revokeOnServer(base, saved) : null
+  saveAgentToken(base, null)
+  console.log(`Logged out of ${base}`)
+  if (revoked === false) {
+    console.log('The token stays valid in Folio. Revoke it under Connect an agent if you no longer need it.')
+  }
 }
 
 // ---------- Links: which Folio artifact a local file or folder is ----------
@@ -512,9 +700,35 @@ export async function linkState(abs, { defaultBase, explicitBase } = {}) {
     const local = exists && hasLocalChanges(abs, link)
     const remote = fresh.latestVersion !== link.version
     const state = !exists ? 'missing locally' : local && remote ? 'conflict' : local ? 'local changes' : remote ? 'behind' : 'up to date'
-    return { ...out, state, latestVersion: fresh.latestVersion, latestAuthor: fresh.latestAuthor, latestSummary: fresh.latestSummary }
+    const lastCommentAt = fresh.lastCommentAt ? new Date(fresh.lastCommentAt).toISOString() : null
+    const seen = link.commentsSeenAt ? Date.parse(link.commentsSeenAt) : NaN
+    const openThreads = Number(fresh.openThreads) || 0
+    // No commentsSeenAt (first session after the upgrade) counts as unseen.
+    const newComments = Boolean(lastCommentAt) && (Number.isNaN(seen) || Date.parse(lastCommentAt) > seen)
+    return {
+      ...out,
+      state,
+      latestVersion: fresh.latestVersion,
+      latestAuthor: fresh.latestAuthor,
+      latestSummary: fresh.latestSummary,
+      openThreads,
+      lastCommentAt,
+      newComments,
+    }
   } catch (err) {
     return { ...out, state: 'error', error: err instanceof CliError ? err.message : String(err?.message || err) }
+  }
+}
+
+/** Looking at an artifact's comments counts as having seen them, for the linked file (if any) in this folder. */
+async function markCommentsSeen(slug, base) {
+  try {
+    const abs = linkedTargets(process.cwd()).find((a) => getLink(a)?.slug === slug)
+    if (!abs) return
+    const fresh = await latestOf(getLink(abs).server || base, slug)
+    if (fresh.lastCommentAt) setLink(abs, { commentsSeenAt: new Date(fresh.lastCommentAt).toISOString() })
+  } catch {
+    // Only bookkeeping; never fail the command over it.
   }
 }
 
@@ -569,13 +783,14 @@ async function statusOrSync(cmd, targets, { flags, defaultBase, explicitBase }) 
 }
 
 function usage() {
-  console.log(`Folio CLI — push, pull and review artifacts with a personal agent token
+  console.log(`Folio CLI — push, pull and review artifacts
 
-Create a token in Folio under "Connect an agent", then:
+Sign in once with folio login (it opens your browser), then:
 
 Usage:
-  folio login --token <folio_pat_…> [--url <baseUrl>]   Save the token for this server
-  folio logout [--url <baseUrl>]                         Forget the saved token
+  folio login [--url <baseUrl>]                          Sign in in the browser and save a token for this server
+  folio login --token <folio_pat_…> [--url <baseUrl>]   Save a token made in Folio under "Connect an agent" instead
+  folio logout [--url <baseUrl>]                         Forget the saved token (Folio revokes it if login made it)
 
   folio push <file|folder> [options]      Publish it, or push the next version of a linked file
                                           file: .html, .md, .csv/.tsv (sheet) or a .json bundle
@@ -613,7 +828,7 @@ Linked files: push and pull remember which artifact a file or folder is in
 a newer version by accident.
 
 Every command takes:
-  --url <baseUrl>     Server URL (default: $FOLIO_URL or http://localhost:3000)
+  --url <baseUrl>     Server URL (default: $FOLIO_URL or https://folio-production-9caabc59.up.railway.app)
   --token <token>     Agent token (default: $FOLIO_TOKEN or the one saved by login)
 `)
 }
@@ -643,7 +858,7 @@ async function main() {
   }
 
   const explicitUrl = flags.url || process.env.FOLIO_URL ? String(flags.url || process.env.FOLIO_URL).replace(/\/+$/, '') : null
-  const baseUrl = explicitUrl || 'http://localhost:3000'
+  const baseUrl = explicitUrl || DEFAULT_URL
   FLAG_TOKEN = typeof flags.token === 'string' ? flags.token : null
   CONFIGURED_BASE = baseUrl
   const token =
@@ -654,7 +869,7 @@ async function main() {
 
   const authHeaders = (extra = {}) => {
     if (!token) {
-      console.error('Agent token required. Create one in Folio under "Connect an agent", then run: folio login --token <token>')
+      console.error(`Not logged in to ${baseUrl}. Run: folio login`)
       process.exit(1)
     }
     return { Authorization: `Bearer ${token}`, ...extra }
@@ -662,8 +877,13 @@ async function main() {
 
   if (cmd === 'login') {
     const given = positionals[1] || (typeof flags.token === 'string' ? flags.token : null)
+    if (!given && flags.token === undefined) {
+      const { email } = await loginWithBrowser(baseUrl)
+      console.log(`Logged in to ${baseUrl} as ${email}`)
+      return
+    }
     if (!given || !String(given).startsWith('folio_pat_')) {
-      console.error('Usage: folio login --token <folio_pat_…> [--url http://localhost:3000]')
+      console.error('Usage: folio login --token <folio_pat_…> [--url <baseUrl>]')
       process.exit(1)
     }
     const res = await apiFetch(baseUrl, '/api/me', {
@@ -678,8 +898,7 @@ async function main() {
   }
 
   if (cmd === 'logout') {
-    saveAgentToken(baseUrl, null)
-    console.log(`Removed the saved token for ${baseUrl}. Revoke it in Folio if you no longer need it.`)
+    await logout(baseUrl)
     return
   }
 
@@ -711,6 +930,8 @@ async function main() {
     const res = await apiFetch(baseUrl, `/api/artifacts/${encodeURIComponent(slug)}/threads?${params.toString()}`, {
       headers: authHeaders(),
     })
+
+    await markCommentsSeen(slug, baseUrl)
 
     if (flags.format === 'json') {
       console.log(JSON.stringify(res.threads, null, 2))
