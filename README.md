@@ -21,3 +21,7 @@ Then run `/mcp`, pick **folio** and sign in. The hooks and the `folio` CLI use a
 The MCP connection points at the hosted Folio (`plugin/.mcp.json`). For another server, change that URL.
 
 This repository is generated from the Folio app; changes made here are overwritten.
+
+## License
+
+[MIT](LICENSE). This covers the plugin only, not the Folio service it connects to.
