@@ -1,0 +1,8 @@
+#!/usr/bin/env node
+// The SessionStart hook puts this folder on PATH for Claude's Bash tool. (A top-level bin/
+// would do that too, but claude.ai refuses plugins that have one.)
+// CommonJS (see plugin/package.json): Node reads an extensionless file by its package type.
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+
+import(pathToFileURL(path.join(__dirname, '..', 'lib', 'folio.mjs')).href).then((m) => m.runCli())

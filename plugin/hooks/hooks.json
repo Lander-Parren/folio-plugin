@@ -1,0 +1,22 @@
+{
+  "description": "Keep files linked to Folio in step: report at session start, pull before editing a stale copy, auto-push at the end of a turn when enabled.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/folio-hook.mjs", "session-start"], "timeout": 15 }]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/folio-hook.mjs", "pre-edit"], "timeout": 15 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/folio-hook.mjs", "stop"], "timeout": 30 }]
+      }
+    ]
+  }
+}

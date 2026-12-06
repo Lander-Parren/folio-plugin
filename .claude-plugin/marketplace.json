@@ -1,0 +1,14 @@
+{
+  "name": "folio",
+  "description": "Folio: review and sync AI-made artifacts.",
+  "owner": {
+    "name": "Lander Parren"
+  },
+  "plugins": [
+    {
+      "name": "folio",
+      "source": "./plugin",
+      "description": "Publish artifacts to Folio for review, pull them back, and keep linked files on the latest version."
+    }
+  ]
+}

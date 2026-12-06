@@ -1,0 +1,19 @@
+{
+  "name": "folio",
+  "version": "1.0.0",
+  "description": "Publish artifacts to Folio for review, pull them back, and keep linked files on the latest version.",
+  "author": {
+    "name": "Lander Parren"
+  },
+  "keywords": [
+    "artifacts",
+    "review",
+    "sync",
+    "mcp"
+  ],
+  "network": {
+    "hosts": [
+      "folio-production-9caabc59.up.railway.app"
+    ]
+  }
+}
